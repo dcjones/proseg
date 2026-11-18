@@ -14,6 +14,7 @@ use indicatif::{ProgressBar, ProgressStyle};
 use log::{info, trace, warn};
 use rayon::current_num_threads;
 use regex::Regex;
+use sampler::collapsed::CollapsedField;
 use sampler::paramoptimizer::ParamOptimizer;
 use sampler::paramsampler::ParamSampler;
 use sampler::transcriptrepo::TranscriptRepo;
@@ -281,6 +282,24 @@ struct Args {
     #[arg(long, default_value_t = 0.5)]
     repo_min_temperature: f32,
 
+    /// EXPERIMENTAL: after the point-estimate iterations, run this many
+    /// transcript-repositioning sweeps with all parameters and morphology frozen,
+    /// at --repo-final-temperature, before reporting. Sharpens reported
+    /// assignments without feeding them back into the expression model.
+    #[arg(long, default_value_t = 0)]
+    repo_final_sweeps: usize,
+
+    /// Temperature for --repo-final-sweeps.
+    #[arg(long, default_value_t = 0.5)]
+    repo_final_temperature: f32,
+
+    /// Mode for the frozen final assignment: "likelihood" (MH tempering λ only,
+    /// as the annealed repo does), "posterior" (MH tempering prior and λ), or
+    /// "cell" (exact per-transcript cell posterior; argmax at T <= 0.01, which
+    /// needs only one sweep).
+    #[arg(long, default_value = "likelihood")]
+    repo_final_mode: String,
+
     /// Disable the optimization (coordinate-ascent / EM) parameter updates during
     /// the point-estimate phase and use the Gibbs sampler in every phase instead.
     /// Mainly for A/B comparison against the optimizer.
@@ -333,6 +352,12 @@ struct Args {
     /// Disable transcript diffusion model
     #[arg(long, default_value_t = false)]
     no_diffusion: bool,
+
+    /// EXPERIMENTAL: score morphology proposals with the position-marginalized
+    /// (collapsed) likelihood, linearized per voxel flip, instead of the
+    /// transcripts currently sampled into the voxel. Post-burn-in only.
+    #[arg(long, default_value_t = false)]
+    collapsed_morphology: bool,
 
     /// Probability of transcript diffusion
     #[arg(long, default_value_t = 0.2)]
@@ -1205,6 +1230,7 @@ fn main() {
             args.check_consistency,
             &prog,
             &mut ll_display,
+            None,
         );
         optimization_step += 1;
     }
@@ -1222,6 +1248,12 @@ fn main() {
     };
 
     transcript_repo.set_voxel_size(&priors, voxels.voxelsize, voxels.voxelsize_z);
+
+    let mut collapsed = if args.collapsed_morphology {
+        Some(CollapsedField::new(&voxels, &priors, &params))
+    } else {
+        None
+    };
 
     // Do enough samples to arrive at a relatively high probability point estimate to report
     for it in 0..args.samples {
@@ -1249,12 +1281,53 @@ fn main() {
             args.check_consistency,
             &prog,
             &mut ll_display,
+            collapsed.as_mut(),
         );
         optimization_step += 1;
     }
 
     // TODO: we may want to reimplement hillclimbing to get a better point
     // estimate to report.
+
+    // EXPERIMENTAL: frozen-parameter sharpening of reported assignments.
+    if args.repo_final_sweeps > 0 && priors.use_diffusion_model {
+        let t0 = Instant::now();
+        for _ in 0..args.repo_final_sweeps {
+            match args.repo_final_mode.as_str() {
+                "likelihood" => transcript_repo.sample_ext(
+                    &mut voxels,
+                    &priors,
+                    &mut params,
+                    args.repo_final_temperature,
+                    false,
+                ),
+                "posterior" => transcript_repo.sample_ext(
+                    &mut voxels,
+                    &priors,
+                    &mut params,
+                    args.repo_final_temperature,
+                    true,
+                ),
+                "cell" => transcript_repo.assign_cell_mode(
+                    &mut voxels,
+                    &priors,
+                    &mut params,
+                    args.repo_final_temperature,
+                ),
+                m => panic!("unknown --repo-final-mode {m}"),
+            }
+        }
+        param_optimizer.recompute_foreground(&priors, &mut params, &voxels);
+        if std::env::var_os("PROSEG_DEPOP").is_some() {
+            println!("DEPOPFINAL\t{}", params.depop_trace());
+        }
+        info!(
+            "final frozen repo: {} sweeps at T={}: {:?}",
+            args.repo_final_sweeps,
+            args.repo_final_temperature,
+            t0.elapsed()
+        );
+    }
 
     // Write point estimates
 
@@ -1432,6 +1505,7 @@ fn main() {
             args.check_consistency,
             &prog,
             &mut ll_display,
+            collapsed.as_mut(),
         );
     }
 
@@ -1524,15 +1598,21 @@ fn run_sampler(
     check_consistency: bool,
     prog: &ProgressBar,
     ll_display: &mut LogLikelihoodDisplay,
+    mut collapsed: Option<&mut CollapsedField>,
 ) {
     // Rebuild the voxel→transcript index from current positions before morphology
     // reads it. Positions are static across the morphology sub-iterations (only
     // repositioning moves transcripts), so one rebuild per iteration suffices.
     voxels.rebuild_voxel_index();
 
+    if let Some(collapsed) = collapsed.as_mut() {
+        collapsed.update(voxels, params);
+    }
+    let collapsed = collapsed.as_deref();
+
     let t_morph = Instant::now();
     for _morph_step in 0..(morphology_steps_per_iter / VOXEL_SAMPLING_BATCH_SIZE).max(1) {
-        voxel_sampler.sample(voxels, priors, params, temperature);
+        voxel_sampler.sample(voxels, priors, params, temperature, collapsed);
     }
     let d_morph = t_morph.elapsed();
 
@@ -1592,6 +1672,17 @@ fn run_sampler(
         perc_assigned = 100.0 * (nassigned as f32) / (ntranscripts as f32),
         perc_foreground = 100.0 * (nforeground as f32) / (ntranscripts as f32),
     ));
+
+    // DEBUG(depop): per-iteration cell population trace.
+    if std::env::var_os("PROSEG_DEPOP").is_some() {
+        prog.suspend(|| {
+            println!(
+                "DEPOP\t{phase}\t{temperature:.4}\t{repo_temperature:.4}\t{nassigned}\t{nforeground}\t{trace}",
+                phase = if burnin { "burnin" } else { "post" },
+                trace = params.depop_trace(),
+            );
+        });
+    }
 
     if ll_trace {
         let ll = ll.unwrap();

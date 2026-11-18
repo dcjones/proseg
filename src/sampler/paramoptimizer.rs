@@ -141,6 +141,17 @@ impl ParamOptimizer {
     // the output. The draw keeps the expected foreground count equal to the soft
     // E-step's, while preserving the integer per-transcript state the voxel
     // sampler and count matrices rely on.
+    // EXPERIMENTAL: recompute the foreground/background split (and foreground
+    // counts) from current transcript positions with parameters held fixed.
+    pub fn recompute_foreground(
+        &self,
+        priors: &ModelPriors,
+        params: &mut ModelParams,
+        voxels: &VoxelCheckerboard,
+    ) {
+        self.optimize_foreground_background(priors, params, voxels, false);
+    }
+
     fn optimize_foreground_background(
         &self,
         priors: &ModelPriors,
