@@ -58,10 +58,19 @@ pub struct CollapsedField {
 
     // [ntranscripts in CSR order] current marginal intensity I_t
     intensity: Vec<f32>,
+
+    // recompute every `update_interval` calls to `maybe_update`
+    update_interval: usize,
+    ncalls: usize,
 }
 
 impl CollapsedField {
-    pub fn new(voxels: &VoxelCheckerboard, priors: &ModelPriors, params: &ModelParams) -> Self {
+    pub fn new(
+        voxels: &VoxelCheckerboard,
+        priors: &ModelPriors,
+        params: &ModelParams,
+        update_interval: usize,
+    ) -> Self {
         assert!(
             params.nunfactored == 0,
             "collapsed morphology requires --nunfactored 0"
@@ -157,7 +166,17 @@ impl CollapsedField {
             intensity: vec![0.0; origin_transcripts.len()],
             origin_offsets,
             origin_transcripts,
+            update_interval: update_interval.max(1),
+            ncalls: 0,
         }
+    }
+
+    // Recompute the field on the first call and every `update_interval` calls after.
+    pub fn maybe_update(&mut self, voxels: &VoxelCheckerboard, params: &ModelParams) {
+        if self.ncalls % self.update_interval == 0 {
+            self.update(voxels, params);
+        }
+        self.ncalls += 1;
     }
 
     #[inline]
@@ -207,38 +226,56 @@ impl CollapsedField {
                 .zip(src.par_chunks(row_len))
                 .for_each(|(out_row, in_row)| {
                     out_row.iter_mut().for_each(|x| *x = 0.0);
-                    for j in 0..nj as isize {
-                        let out = &mut out_row[j as usize * nh..(j as usize + 1) * nh];
-                        for (d, &kd) in kernel.iter().enumerate() {
-                            let jj = j + d as isize - c;
-                            if jj < 0 || jj >= nj as isize {
-                                continue;
-                            }
-                            let inp = &in_row[jj as usize * nh..(jj as usize + 1) * nh];
-                            for (o, &x) in out.iter_mut().zip(inp) {
-                                *o += kd * x;
-                            }
+                    // one contiguous shifted axpy per tap: out[j] += k_d in[j + δ]
+                    for (d, &kd) in kernel.iter().enumerate() {
+                        let δ = d as isize - c;
+                        let lo = (-δ).max(0) as usize;
+                        let hi = (nj as isize - δ).min(nj as isize);
+                        if hi <= lo as isize {
+                            continue;
+                        }
+                        let hi = hi as usize;
+                        let out = &mut out_row[lo * nh..hi * nh];
+                        let src_lo = (lo as isize + δ) as usize;
+                        let inp = &in_row[src_lo * nh..(src_lo + hi - lo) * nh];
+                        for (o, &x) in out.iter_mut().zip(inp) {
+                            *o += kd * x;
                         }
                     }
                 });
 
-            // pass along i (across rows), accumulate weighted into dst
+            // pass along i (across rows), accumulate weighted into dst.
+            //
+            // Tiled: each task owns a block of BI output rows and walks it in
+            // column strips of BJ voxels, so the (BI + taps) input row segments
+            // it touches stay in cache instead of re-streaming whole rows from
+            // memory once per tap.
+            const BI: usize = 32;
+            const BJ: usize = 32;
             let tmp_ro: &Vec<f32> = tmp;
-            dst.par_chunks_mut(row_len)
+            dst.par_chunks_mut(row_len * BI)
                 .enumerate()
-                .for_each(|(row, out_row)| {
-                    let k = row / ni;
-                    let i = (row % ni) as isize;
-                    for (d, &kd) in kernel.iter().enumerate() {
-                        let ii = i + d as isize - c;
-                        if ii < 0 || ii >= ni as isize {
-                            continue;
-                        }
-                        let src_row = (k * ni + ii as usize) * row_len;
-                        let inp = &tmp_ro[src_row..src_row + row_len];
-                        let wk = w * kd;
-                        for (o, &x) in out_row.iter_mut().zip(inp) {
-                            *o += wk * x;
+                .for_each(|(blk, out_blk)| {
+                    let nrows = out_blk.len() / row_len;
+                    for js in (0..nj).step_by(BJ) {
+                        let (a, b) = (js * nh, (js + BJ).min(nj) * nh);
+                        for r in 0..nrows {
+                            let row = blk * BI + r;
+                            let k = row / ni;
+                            let i = (row % ni) as isize;
+                            let out = &mut out_blk[r * row_len + a..r * row_len + b];
+                            for (d, &kd) in kernel.iter().enumerate() {
+                                let ii = i + d as isize - c;
+                                if ii < 0 || ii >= ni as isize {
+                                    continue;
+                                }
+                                let src_row = (k * ni + ii as usize) * row_len;
+                                let inp = &tmp_ro[src_row + a..src_row + b];
+                                let wk = w * kd;
+                                for (o, &x) in out.iter_mut().zip(inp) {
+                                    *o += wk * x;
+                                }
+                            }
                         }
                     }
                 });
@@ -274,8 +311,11 @@ impl CollapsedField {
                 });
         }
 
+        let t_raster = t0.elapsed();
+
         // 2. B = K ⋆ Φ  (into s)
         self.blur();
+        let t_blur1 = t0.elapsed();
 
         // 3. I_t = θ_g · B(o_t) + λ_bg;   u(o) = Σ_t θ_g / I_t  (into buf_a)
         {
@@ -329,10 +369,19 @@ impl CollapsedField {
                 });
         }
 
+        let t_u = t0.elapsed();
+
         // 4. S = K ⋆ u  (into s)
         self.blur();
 
-        info!("collapsed field update: {:?}", t0.elapsed());
+        info!(
+            "collapsed field update: {:?} (raster {:?}, blur {:?}, intensity {:?}, blur {:?})",
+            t0.elapsed(),
+            t_raster,
+            t_blur1 - t_raster,
+            t_u - t_blur1,
+            t0.elapsed() - t_u
+        );
 
         if let Some(n) = std::env::var("PROSEG_COLLAPSED_CHECK")
             .ok()

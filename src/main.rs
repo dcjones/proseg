@@ -359,6 +359,11 @@ struct Args {
     #[arg(long, default_value_t = false)]
     collapsed_morphology: bool,
 
+    /// EXPERIMENTAL: recompute the collapsed morphology field every N iterations
+    /// (it changes slowly; morphology reads the last computed field in between).
+    #[arg(long, default_value_t = 1)]
+    collapsed_update_interval: usize,
+
     /// Probability of transcript diffusion
     #[arg(long, default_value_t = 0.2)]
     diffusion_probability: f32,
@@ -1250,7 +1255,12 @@ fn main() {
     transcript_repo.set_voxel_size(&priors, voxels.voxelsize, voxels.voxelsize_z);
 
     let mut collapsed = if args.collapsed_morphology {
-        Some(CollapsedField::new(&voxels, &priors, &params))
+        Some(CollapsedField::new(
+            &voxels,
+            &priors,
+            &params,
+            args.collapsed_update_interval,
+        ))
     } else {
         None
     };
@@ -1606,7 +1616,7 @@ fn run_sampler(
     voxels.rebuild_voxel_index();
 
     if let Some(collapsed) = collapsed.as_mut() {
-        collapsed.update(voxels, params);
+        collapsed.maybe_update(voxels, params);
     }
     let collapsed = collapsed.as_deref();
 
