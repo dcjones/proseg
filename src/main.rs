@@ -14,7 +14,6 @@ use indicatif::{ProgressBar, ProgressStyle};
 use log::{info, trace, warn};
 use rayon::current_num_threads;
 use regex::Regex;
-use sampler::collapsed::CollapsedField;
 use sampler::paramoptimizer::ParamOptimizer;
 use sampler::paramsampler::ParamSampler;
 use sampler::transcriptrepo::TranscriptRepo;
@@ -352,17 +351,6 @@ struct Args {
     /// Disable transcript diffusion model
     #[arg(long, default_value_t = false)]
     no_diffusion: bool,
-
-    /// EXPERIMENTAL: score morphology proposals with the position-marginalized
-    /// (collapsed) likelihood, linearized per voxel flip, instead of the
-    /// transcripts currently sampled into the voxel. Post-burn-in only.
-    #[arg(long, default_value_t = false)]
-    collapsed_morphology: bool,
-
-    /// EXPERIMENTAL: recompute the collapsed morphology field every N iterations
-    /// (it changes slowly; morphology reads the last computed field in between).
-    #[arg(long, default_value_t = 1)]
-    collapsed_update_interval: usize,
 
     /// Probability of transcript diffusion
     #[arg(long, default_value_t = 0.2)]
@@ -1235,7 +1223,6 @@ fn main() {
             args.check_consistency,
             &prog,
             &mut ll_display,
-            None,
         );
         optimization_step += 1;
     }
@@ -1253,17 +1240,6 @@ fn main() {
     };
 
     transcript_repo.set_voxel_size(&priors, voxels.voxelsize, voxels.voxelsize_z);
-
-    let mut collapsed = if args.collapsed_morphology {
-        Some(CollapsedField::new(
-            &voxels,
-            &priors,
-            &params,
-            args.collapsed_update_interval,
-        ))
-    } else {
-        None
-    };
 
     // Do enough samples to arrive at a relatively high probability point estimate to report
     for it in 0..args.samples {
@@ -1291,7 +1267,6 @@ fn main() {
             args.check_consistency,
             &prog,
             &mut ll_display,
-            collapsed.as_mut(),
         );
         optimization_step += 1;
     }
@@ -1515,7 +1490,6 @@ fn main() {
             args.check_consistency,
             &prog,
             &mut ll_display,
-            collapsed.as_mut(),
         );
     }
 
@@ -1608,21 +1582,15 @@ fn run_sampler(
     check_consistency: bool,
     prog: &ProgressBar,
     ll_display: &mut LogLikelihoodDisplay,
-    mut collapsed: Option<&mut CollapsedField>,
 ) {
     // Rebuild the voxel→transcript index from current positions before morphology
     // reads it. Positions are static across the morphology sub-iterations (only
     // repositioning moves transcripts), so one rebuild per iteration suffices.
     voxels.rebuild_voxel_index();
 
-    if let Some(collapsed) = collapsed.as_mut() {
-        collapsed.maybe_update(voxels, params);
-    }
-    let collapsed = collapsed.as_deref();
-
     let t_morph = Instant::now();
     for _morph_step in 0..(morphology_steps_per_iter / VOXEL_SAMPLING_BATCH_SIZE).max(1) {
-        voxel_sampler.sample(voxels, priors, params, temperature, collapsed);
+        voxel_sampler.sample(voxels, priors, params, temperature);
     }
     let d_morph = t_morph.elapsed();
 

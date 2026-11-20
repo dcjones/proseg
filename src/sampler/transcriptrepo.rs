@@ -34,7 +34,7 @@ fn sq_sum(v: &[f32]) -> f32 {
 // Turn a one-sided distance pmf (index = |distance| in voxels) into a
 // symmetric two-sided pmf centered at zero, so a sampled index minus the
 // center yields a signed offset.
-pub(crate) fn two_sided_pmf(mut pmf: Vec<f32>) -> Vec<f32> {
+fn two_sided_pmf(mut pmf: Vec<f32>) -> Vec<f32> {
     pmf.reverse();
     let n = pmf.len();
     pmf.resize(2 * n - 1, 0.0);
@@ -479,13 +479,13 @@ fn apply_move(
     voxels.transcript_voxel[idx].store(neighbor.raw(), Relaxed);
 }
 
-pub(crate) struct VoxelDiffusionPrior {
+struct VoxelDiffusionPrior {
     pub pmf: Vec<f32>,
 }
 
 // Simple memoized discrete distance prior
 impl VoxelDiffusionPrior {
-    pub(crate) fn new(voxelsize: f32, σ: f32, eps: f32) -> VoxelDiffusionPrior {
+    fn new(voxelsize: f32, σ: f32, eps: f32) -> VoxelDiffusionPrior {
         let mut pmf = Vec::new();
 
         let mut d = 0.0;

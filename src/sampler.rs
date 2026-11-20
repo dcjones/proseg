@@ -1,5 +1,4 @@
 mod atomiccountvec;
-pub mod collapsed;
 pub mod connectivity;
 pub mod csrmat;
 mod featureselection;

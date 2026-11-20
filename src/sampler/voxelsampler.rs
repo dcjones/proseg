@@ -1,7 +1,6 @@
 use crate::sampler::transcripts::{BACKGROUND_CELL, CellIndex};
 use crate::sampler::voxelcheckerboard::UndirectedVoxelPair;
 
-use super::collapsed::CollapsedField;
 use super::math::halfnormal_logpdf;
 use super::voxelcheckerboard::{
     TranscriptFixedState, Voxel, VoxelCheckerboard, VoxelQuad, VoxelState,
@@ -92,7 +91,6 @@ impl VoxelSampler {
         priors: &ModelPriors,
         params: &ModelParams,
         temperature: f32,
-        collapsed: Option<&CollapsedField>,
     ) {
         let t0 = Instant::now();
 
@@ -122,15 +120,8 @@ impl VoxelSampler {
                     }
                     let proposal = proposal.unwrap();
 
-                    let mut logu = self.evaluate_proposal(
-                        voxels,
-                        quad,
-                        priors,
-                        params,
-                        voxelsize_z,
-                        proposal,
-                        collapsed,
-                    );
+                    let mut logu =
+                        self.evaluate_proposal(voxels, quad, priors, params, voxelsize_z, proposal);
                     // Simulated-annealing acceptance for target π^(1/temperature):
                     // temper only the log-posterior ratio (δ) and keep the
                     // Metropolis-Hastings proposal-imbalance correction untempered.
@@ -309,7 +300,6 @@ impl VoxelSampler {
         params: &ModelParams,
         _voxelsize_z: f32,
         proposal: Proposal,
-        collapsed: Option<&CollapsedField>,
     ) -> f32 {
         let mut δ = 0.0; // Metropolis-Hastings ratio
 
@@ -365,41 +355,9 @@ impl VoxelSampler {
             }
         }
 
-        // EXPERIMENTAL: collapsed, linearized data term (see collapsed.rs). The
-        // exposure term below is shared with the standard score.
-        if let Some(collapsed) = collapsed {
-            if let Some(s_v) = collapsed.s_at(proposal.voxel) {
-                let mut d = 0.0;
-                match (φ_c_factored, φ_p_factored) {
-                    (Some(φ_c), Some(φ_p)) => {
-                        for ((&s, &c), &p) in s_v.iter().zip(φ_c.iter()).zip(φ_p.iter()) {
-                            d += s * (p - c);
-                        }
-                    }
-                    (Some(φ_c), None) => {
-                        for (&s, &c) in s_v.iter().zip(φ_c.iter()) {
-                            d -= s * c;
-                        }
-                    }
-                    (None, Some(φ_p)) => {
-                        for (&s, &p) in s_v.iter().zip(φ_p.iter()) {
-                            d += s * p;
-                        }
-                    }
-                    (None, None) => {}
-                }
-                δ += d;
-            }
-        }
-
         // TODO: Previous version of this tried to avoid redundant lookups. This rewrite is more direct,
         // so it may be an optimization oppourtunity.
-        let standard_transcripts = if collapsed.is_some() {
-            None
-        } else {
-            Some(voxels.voxel_index.voxel_transcripts(proposal.voxel))
-        };
-        for transcript_idx in standard_transcripts.into_iter().flatten() {
+        for transcript_idx in voxels.voxel_index.voxel_transcripts(proposal.voxel) {
             let TranscriptFixedState {
                 original_voxel,
                 gene,
