@@ -21,14 +21,6 @@ pub struct TranscriptRepo {
     proposal_near_xy: Multinomial<f32>,
     proposal_far_xy: Multinomial<f32>,
     proposal_z: Multinomial<f32>,
-    // squared sums of the 1D pmfs (2D mass of each kernel component)
-    near_norm2: f32,
-    far_norm2: f32,
-}
-
-fn sq_sum(v: &[f32]) -> f32 {
-    let s: f32 = v.iter().sum();
-    s * s
 }
 
 // Turn a one-sided distance pmf (index = |distance| in voxels) into a
@@ -64,8 +56,6 @@ impl TranscriptRepo {
         let proposal_z = Multinomial::from_probs(&proposal_z_probs);
 
         TranscriptRepo {
-            near_norm2: sq_sum(&proposal_near_xy_probs),
-            far_norm2: sq_sum(&proposal_far_xy_probs),
             proposal_near_xy_probs,
             proposal_far_xy_probs,
             proposal_z_probs,
@@ -88,8 +78,6 @@ impl TranscriptRepo {
         self.proposal_near_xy = Multinomial::from_probs(&self.proposal_near_xy_probs);
         self.proposal_far_xy = Multinomial::from_probs(&self.proposal_far_xy_probs);
         self.proposal_z = Multinomial::from_probs(&self.proposal_z_probs);
-        self.near_norm2 = sq_sum(&self.proposal_near_xy_probs);
-        self.far_norm2 = sq_sum(&self.proposal_far_xy_probs);
     }
 
     pub fn sample(
@@ -98,19 +86,6 @@ impl TranscriptRepo {
         priors: &ModelPriors,
         params: &mut ModelParams,
         temperature: f32,
-    ) {
-        self.sample_ext(voxels, priors, params, temperature, false);
-    }
-
-    // EXPERIMENTAL: as `sample`, optionally tempering the diffusion prior along
-    // with the likelihood (target ∝ (K·λ)^(1/T) rather than K·λ^(1/T)).
-    pub fn sample_ext(
-        &self,
-        voxels: &mut VoxelCheckerboard,
-        priors: &ModelPriors,
-        params: &mut ModelParams,
-        temperature: f32,
-        temper_prior: bool,
     ) {
         let t0 = Instant::now();
         // All updates go through interior mutability: the position array is
@@ -133,7 +108,6 @@ impl TranscriptRepo {
                     params,
                     idx,
                     temperature,
-                    temper_prior,
                 );
             });
         trace!("transcript repo: {:?}", t0.elapsed());
@@ -154,7 +128,6 @@ impl TranscriptRepo {
         params: &ModelParams,
         idx: usize,
         temperature: f32,
-        temper_prior: bool,
     ) {
         use std::sync::atomic::Ordering::Relaxed;
 
@@ -206,20 +179,8 @@ impl TranscriptRepo {
         // background→background), the Poisson rates are identical — same cell,
         // gene, and original voxel — so the acceptance ratio is exactly 1 and we
         // can accept without evaluating either λ dot product.
-        // Prior tempering: the proposal is the prior K, so targeting
-        // (K λ)^(1/T) adds a factor (K'/K)^(1/T - 1) to the acceptance ratio.
-        let prior_factor = if temper_prior && temperature < 1.0 {
-            let [ci, cj, _] = current_voxel.coords();
-            let [oi, oj, _] = original_voxel.coords();
-            let k_cur = self.kernel2d(ci - oi, cj - oj, priors.p_diffusion);
-            let k_new = self.kernel2d(di, dj, priors.p_diffusion);
-            (k_new / k_cur).powf(1.0 / temperature - 1.0)
-        } else {
-            1.0
-        };
-
         let accept_prob = if cell == neighbor_cell {
-            prior_factor
+            1.0
         } else {
             let density = voxels.get_voxel_density(original_voxel);
             let λ_bg = params.λ_bg[[gene, original_voxel.k() as usize, density]];
@@ -261,222 +222,40 @@ impl TranscriptRepo {
             // temperature == 1. The prior terms already cancel (independence
             // proposal from the diffusion prior), so the ratio is purely the
             // likelihood ratio and tempering it is the correct annealed kernel.
-            prior_factor
-                * if temperature < 1.0 {
-                    ratio.powf(1.0 / temperature)
-                } else {
-                    ratio
-                }
+            if temperature < 1.0 {
+                ratio.powf(1.0 / temperature)
+            } else {
+                ratio
+            }
         };
 
         if rng.random::<f32>() > accept_prob {
             return;
         }
 
-        apply_move(
-            voxels,
-            params,
-            idx,
-            original_voxel,
-            gene,
-            cell,
-            neighbor_cell,
-            neighbor,
-        );
-    }
+        // Move the transcript's count between cells. Same-cell moves (including
+        // background→background) leave the count table unchanged — same cell,
+        // gene, and original voxel → same density/layer key — so we skip them.
+        if cell != neighbor_cell {
+            let k_origin = original_voxel.k() as usize;
+            let density = voxels.get_voxel_density(original_voxel);
+            let key = CountMatRowKey::new(gene as u32, k_origin as u32, density as u8);
 
-    // Diffusion prior mass at xy offset (di, dj), normalized per component.
-    fn kernel2d(&self, di: i32, dj: i32, p_far: f32) -> f32 {
-        let at = |pmf: &[f32], d: i32| -> f32 {
-            let c = ((pmf.len() - 1) / 2) as i32;
-            if d.abs() > c {
-                0.0
+            if cell == BACKGROUND_CELL {
+                params.unassigned_counts[density][k_origin].sub(gene, 1);
             } else {
-                pmf[(d + c) as usize]
+                params.counts.row(cell as usize).write().sub(key, 1);
             }
-        };
-        let n = &self.proposal_near_xy_probs;
-        let f = &self.proposal_far_xy_probs;
-        (1.0 - p_far) * at(n, di) * at(n, dj) / self.near_norm2
-            + p_far * at(f, di) * at(f, dj) / self.far_norm2
+
+            if neighbor_cell == BACKGROUND_CELL {
+                params.unassigned_counts[density][k_origin].add(gene, 1);
+            } else {
+                params.counts.row(neighbor_cell as usize).write().add(key, 1);
+            }
+        }
+
+        voxels.transcript_voxel[idx].store(neighbor.raw(), Relaxed);
     }
-
-    // EXPERIMENTAL: assign each transcript by its exact cell posterior given
-    // fixed morphology and parameters, P(c | o, g) ∝ w_c(o) (λ_cg + λ_bg), where
-    // w_c(o) is the diffusion-kernel mass of cell c around origin voxel o (the
-    // background region gets w_bg(o) λ_bg). Takes the argmax if temperature <=
-    // 0.01, otherwise samples ∝ P^(1/T). Each transcript is placed at the
-    // highest-kernel voxel of its chosen cell. x/y only (z layer kept).
-    pub fn assign_cell_mode(
-        &self,
-        voxels: &mut VoxelCheckerboard,
-        priors: &ModelPriors,
-        params: &mut ModelParams,
-        temperature: f32,
-    ) {
-        use rayon::prelude::*;
-        use std::sync::atomic::Ordering::Relaxed;
-        let t0 = Instant::now();
-        let voxels: &VoxelCheckerboard = voxels;
-        let params: &ModelParams = params;
-        let states = voxels.states_view();
-        let p_far = priors.p_diffusion;
-
-        // 2D kernel support
-        let r = ((self
-            .proposal_far_xy_probs
-            .len()
-            .max(self.proposal_near_xy_probs.len())
-            - 1)
-            / 2) as i32;
-        let mut offsets: Vec<(i32, i32, f32)> = Vec::new();
-        for di in -r..=r {
-            for dj in -r..=r {
-                let k = self.kernel2d(di, dj, p_far);
-                if k > 1e-7 {
-                    offsets.push((di, dj, k));
-                }
-            }
-        }
-
-        // group transcripts by origin voxel
-        let fixed = &voxels.transcript_fixed_state;
-        let n = fixed.len();
-        let mut order: Vec<u32> = (0..n as u32).collect();
-        order.par_sort_unstable_by_key(|&t| fixed[t as usize].original_voxel.raw());
-        let mut groups: Vec<(usize, usize)> = Vec::new();
-        let mut lo = 0;
-        for i in 1..=n {
-            if i == n
-                || fixed[order[i] as usize].original_voxel
-                    != fixed[order[lo] as usize].original_voxel
-            {
-                groups.push((lo, i));
-                lo = i;
-            }
-        }
-
-        groups.par_iter().for_each_init(rng, |rng, &(lo, hi)| {
-            let o = fixed[order[lo] as usize].original_voxel;
-            // (cell, kernel mass w, best voxel, best kernel value)
-            let mut cands: Vec<(u32, f32, Voxel, f32)> = Vec::with_capacity(16);
-            for &(di, dj, k) in &offsets {
-                let v = o.offset_coords(di, dj, 0);
-                if v.is_oob() {
-                    continue;
-                }
-                let q = (
-                    v.i() as u32 / voxels.quadsize as u32,
-                    v.j() as u32 / voxels.quadsize as u32,
-                );
-                if !voxels.quads_coords.contains(&q) {
-                    continue;
-                }
-                let c = states.get_voxel_cell(v);
-                match cands.iter_mut().find(|x| x.0 == c) {
-                    Some(x) => {
-                        x.1 += k;
-                        if k > x.3 {
-                            x.2 = v;
-                            x.3 = k;
-                        }
-                    }
-                    None => cands.push((c, k, v, k)),
-                }
-            }
-            if cands.is_empty() {
-                return;
-            }
-            let density = voxels.get_voxel_density(o);
-            let mut scores = vec![0f32; cands.len()];
-            let mut w = vec![0f32; cands.len()];
-            for &t in &order[lo..hi] {
-                let idx = t as usize;
-                let gene = fixed[idx].gene as usize;
-                let λ_bg = params.λ_bg[[gene, o.k() as usize, density]];
-                let θ_g = params.θ.row(gene);
-                for (sc, cand) in scores.iter_mut().zip(&cands) {
-                    let λ = if cand.0 == BACKGROUND_CELL {
-                        λ_bg
-                    } else {
-                        params.φ.row(cand.0 as usize).dot(&θ_g) + λ_bg
-                    };
-                    *sc = cand.1 * λ;
-                }
-                let choice = if temperature <= 0.01 {
-                    let mut best = 0;
-                    for i in 1..scores.len() {
-                        if scores[i] > scores[best] {
-                            best = i;
-                        }
-                    }
-                    best
-                } else {
-                    let m = scores.iter().cloned().fold(0.0, f32::max);
-                    for (wi, sc) in w.iter_mut().zip(&scores) {
-                        *wi = (sc / m).powf(1.0 / temperature);
-                    }
-                    let mut u = rng.random::<f32>() * w.iter().sum::<f32>();
-                    let mut ch = w.len() - 1;
-                    for (i, wi) in w.iter().enumerate() {
-                        if u < *wi {
-                            ch = i;
-                            break;
-                        }
-                        u -= wi;
-                    }
-                    ch
-                };
-                let (new_cell, _, new_voxel, _) = cands[choice];
-                let new_voxel = new_voxel.setk(o.k());
-                let current_voxel = Voxel::from_raw(voxels.transcript_voxel[idx].load(Relaxed));
-                let cell = states.get_voxel_cell(current_voxel);
-                apply_move(voxels, params, idx, o, gene, cell, new_cell, new_voxel);
-            }
-        });
-        trace!("cell-mode assignment: {:?}", t0.elapsed());
-    }
-}
-
-// Move transcript `idx` to voxel `neighbor` (in `neighbor_cell`), updating the
-// count tables. Same-cell moves (including background→background) leave the
-// count table unchanged — same cell, gene, and original voxel → same
-// density/layer key — so we skip them.
-#[allow(clippy::too_many_arguments)]
-fn apply_move(
-    voxels: &VoxelCheckerboard,
-    params: &ModelParams,
-    idx: usize,
-    original_voxel: Voxel,
-    gene: usize,
-    cell: u32,
-    neighbor_cell: u32,
-    neighbor: Voxel,
-) {
-    use std::sync::atomic::Ordering::Relaxed;
-    if cell != neighbor_cell {
-        let k_origin = original_voxel.k() as usize;
-        let density = voxels.get_voxel_density(original_voxel);
-        let key = CountMatRowKey::new(gene as u32, k_origin as u32, density as u8);
-
-        if cell == BACKGROUND_CELL {
-            params.unassigned_counts[density][k_origin].sub(gene, 1);
-        } else {
-            params.counts.row(cell as usize).write().sub(key, 1);
-        }
-
-        if neighbor_cell == BACKGROUND_CELL {
-            params.unassigned_counts[density][k_origin].add(gene, 1);
-        } else {
-            params
-                .counts
-                .row(neighbor_cell as usize)
-                .write()
-                .add(key, 1);
-        }
-    }
-
-    voxels.transcript_voxel[idx].store(neighbor.raw(), Relaxed);
 }
 
 struct VoxelDiffusionPrior {

@@ -926,62 +926,6 @@ impl ModelParams {
         (mean, median)
     }
 
-    // DEBUG(depop): per-cell assigned-count distribution summary, tab separated:
-    //   n0  n<5  n<20  q10  q50  q90  max  per-component(pop:n<5:mean density)
-    pub fn depop_trace(&self) -> String {
-        let ncells = self.ncells();
-        let mut tot: Vec<u64> = (0..ncells)
-            .map(|c| {
-                self.counts
-                    .row(c)
-                    .read()
-                    .iter_nonzeros()
-                    .map(|(_, v)| v as u64)
-                    .sum::<u64>()
-            })
-            .collect();
-        let n0 = tot.iter().filter(|&&t| t == 0).count();
-        let n5 = tot.iter().filter(|&&t| t < 5).count();
-        let n20 = tot.iter().filter(|&&t| t < 20).count();
-        let ncomp = self.ncomponents();
-        let mut pop = vec![0usize; ncomp];
-        let mut empty = vec![0usize; ncomp];
-        let mut dens = vec![0f64; ncomp];
-        for c in 0..ncells {
-            let z = self.z[c] as usize;
-            pop[z] += 1;
-            if tot[c] < 5 {
-                empty[z] += 1;
-            }
-            let v = self.cell_voxel_count.get(c).max(1) as f64 * self.voxel_volume as f64;
-            dens[z] += tot[c] as f64 / v;
-        }
-        let comp: Vec<String> = (0..ncomp)
-            .map(|t| {
-                format!(
-                    "{}:{}:{:.1}",
-                    pop[t],
-                    empty[t],
-                    if pop[t] > 0 {
-                        dens[t] / pop[t] as f64
-                    } else {
-                        0.0
-                    }
-                )
-            })
-            .collect();
-        tot.sort();
-        let q = |p: f64| tot[((ncells as f64 - 1.0) * p) as usize];
-        format!(
-            "{n0}\t{n5}\t{n20}\t{}\t{}\t{}\t{}\t{}",
-            q(0.1),
-            q(0.5),
-            q(0.9),
-            tot[ncells - 1],
-            comp.join(" ")
-        )
-    }
-
     pub fn nassigned(&self) -> usize {
         self.counts.sum() as usize
     }

@@ -132,17 +132,8 @@ impl ParamOptimizer {
             });
     }
 
-    // Foreground/background assignment, drawn from the two-component Poisson
-    // mixture posterior P(fg) = λ_cg / (λ_cg + λ_bg) exactly as the sampler does.
-    // This is deliberately NOT a hard argmax (fg iff λ_cg > λ_bg): under the
-    // argmax a gene whose rate falls below background in every cell has all its
-    // transcripts sent to background, so its latent counts vanish, θ_g collapses
-    // to the αθ floor and λ_bg grows — an absorbing state that zeroes the gene in
-    // the output. The draw keeps the expected foreground count equal to the soft
-    // E-step's, while preserving the integer per-transcript state the voxel
-    // sampler and count matrices rely on.
-    // EXPERIMENTAL: recompute the foreground/background split (and foreground
-    // counts) from current transcript positions with parameters held fixed.
+    // Recompute the foreground/background split (and foreground counts) from
+    // current transcript positions with parameters held fixed.
     pub fn recompute_foreground(
         &self,
         priors: &ModelPriors,
@@ -152,6 +143,15 @@ impl ParamOptimizer {
         self.optimize_foreground_background(priors, params, voxels, false);
     }
 
+    // Foreground/background assignment, drawn from the two-component Poisson
+    // mixture posterior P(fg) = λ_cg / (λ_cg + λ_bg) exactly as the sampler does.
+    // This is deliberately NOT a hard argmax (fg iff λ_cg > λ_bg): under the
+    // argmax a gene whose rate falls below background in every cell has all its
+    // transcripts sent to background, so its latent counts vanish, θ_g collapses
+    // to the αθ floor and λ_bg grows — an absorbing state that zeroes the gene in
+    // the output. The draw keeps the expected foreground count equal to the soft
+    // E-step's, while preserving the integer per-transcript state the voxel
+    // sampler and count matrices rely on.
     fn optimize_foreground_background(
         &self,
         priors: &ModelPriors,

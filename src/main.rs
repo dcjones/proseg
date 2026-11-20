@@ -269,35 +269,30 @@ struct Args {
     #[arg(long, default_value_t = 0.1)]
     min_temperature: f32,
 
-    /// Final temperature for the transcript-repositioning (repo) sampler, annealed
-    /// separately from the morphology sampler. Repo only runs in the post-burn-in
-    /// point-estimate phase, so it is annealed from 1.0 down to this value across
-    /// just those iterations (starting warm, unlike morphology which is already
-    /// cold by the time repo activates). Repo is a powerful move that, driven too
-    /// cold with deterministic parameters, over-commits transcript assignments and
-    /// over-clusters dense (whole-transcriptome) panels; keeping its floor warmer
-    /// than --min-temperature avoids that runaway. Set to 1.0 to disable repo
-    /// annealing entirely.
-    #[arg(long, default_value_t = 0.5)]
+    /// Final temperature for annealing the transcript-repositioning (repo)
+    /// sampler during the point-estimate phase, annealed from 1.0 down to this
+    /// value across the post-burn-in iterations. The default, 1.0, disables repo
+    /// annealing. Annealing feeds sharpened assignments back into the expression
+    /// model, a rich-get-richer feedback that can empty cells entirely when the
+    /// diffusion kernel is wide (e.g. sequencing-based platforms). Reported
+    /// assignments are sharpened instead by --repo-final-sweeps, with parameters
+    /// frozen.
+    #[arg(long, default_value_t = 1.0)]
     repo_min_temperature: f32,
 
-    /// EXPERIMENTAL: after the point-estimate iterations, run this many
-    /// transcript-repositioning sweeps with all parameters and morphology frozen,
-    /// at --repo-final-temperature, before reporting. Sharpens reported
-    /// assignments without feeding them back into the expression model.
-    #[arg(long, default_value_t = 0)]
+    /// After the point-estimate iterations, run this many transcript-repositioning
+    /// sweeps with parameters and morphology frozen, tempering the likelihood (not
+    /// the diffusion prior) at --repo-final-temperature, before reporting. This
+    /// sharpens reported assignments without feeding them back into the
+    /// expression model. Set to 0 to disable.
+    #[arg(long, default_value_t = 20)]
     repo_final_sweeps: usize,
 
-    /// Temperature for --repo-final-sweeps.
-    #[arg(long, default_value_t = 0.5)]
+    /// Temperature for --repo-final-sweeps. Lower values move more transcripts to
+    /// the cell whose expression best explains them, within the diffusion
+    /// kernel's reach.
+    #[arg(long, default_value_t = 0.25)]
     repo_final_temperature: f32,
-
-    /// Mode for the frozen final assignment: "likelihood" (MH tempering λ only,
-    /// as the annealed repo does), "posterior" (MH tempering prior and λ), or
-    /// "cell" (exact per-transcript cell posterior; argmax at T <= 0.01, which
-    /// needs only one sweep).
-    #[arg(long, default_value = "likelihood")]
-    repo_final_mode: String,
 
     /// Disable the optimization (coordinate-ascent / EM) parameter updates during
     /// the point-estimate phase and use the Gibbs sampler in every phase instead.
@@ -1274,38 +1269,21 @@ fn main() {
     // TODO: we may want to reimplement hillclimbing to get a better point
     // estimate to report.
 
-    // EXPERIMENTAL: frozen-parameter sharpening of reported assignments.
+    // Sharpen reported assignments: repositioning sweeps with parameters and
+    // morphology frozen, tempering only the likelihood (target ∝ K·λ^(1/T)).
+    // Nothing is fed back into the expression model, so unlike annealing repo
+    // during fitting there is no rich-get-richer feedback to run away.
     if args.repo_final_sweeps > 0 && priors.use_diffusion_model {
         let t0 = Instant::now();
         for _ in 0..args.repo_final_sweeps {
-            match args.repo_final_mode.as_str() {
-                "likelihood" => transcript_repo.sample_ext(
-                    &mut voxels,
-                    &priors,
-                    &mut params,
-                    args.repo_final_temperature,
-                    false,
-                ),
-                "posterior" => transcript_repo.sample_ext(
-                    &mut voxels,
-                    &priors,
-                    &mut params,
-                    args.repo_final_temperature,
-                    true,
-                ),
-                "cell" => transcript_repo.assign_cell_mode(
-                    &mut voxels,
-                    &priors,
-                    &mut params,
-                    args.repo_final_temperature,
-                ),
-                m => panic!("unknown --repo-final-mode {m}"),
-            }
+            transcript_repo.sample(
+                &mut voxels,
+                &priors,
+                &mut params,
+                args.repo_final_temperature,
+            );
         }
         param_optimizer.recompute_foreground(&priors, &mut params, &voxels);
-        if std::env::var_os("PROSEG_DEPOP").is_some() {
-            println!("DEPOPFINAL\t{}", params.depop_trace());
-        }
         info!(
             "final frozen repo: {} sweeps at T={}: {:?}",
             args.repo_final_sweeps,
@@ -1650,17 +1628,6 @@ fn run_sampler(
         perc_assigned = 100.0 * (nassigned as f32) / (ntranscripts as f32),
         perc_foreground = 100.0 * (nforeground as f32) / (ntranscripts as f32),
     ));
-
-    // DEBUG(depop): per-iteration cell population trace.
-    if std::env::var_os("PROSEG_DEPOP").is_some() {
-        prog.suspend(|| {
-            println!(
-                "DEPOP\t{phase}\t{temperature:.4}\t{repo_temperature:.4}\t{nassigned}\t{nforeground}\t{trace}",
-                phase = if burnin { "burnin" } else { "post" },
-                trace = params.depop_trace(),
-            );
-        });
-    }
 
     if ll_trace {
         let ll = ll.unwrap();
